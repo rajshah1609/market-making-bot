@@ -107,8 +107,8 @@ exports.PlaceOrder = async (exchange, orderData) => {
       }
     } else if (exchange == "lbank") {
       const resp = await lbank.placeOrder(orderData);
-      if (resp != "" && resp != "error" && resp != null) {
-        orderId = resp.data.order_id;
+      if (resp && resp !== "error" && resp.code == 200 && resp.data) {
+        orderId = resp.data.orderId || resp.data.order_id;
       } else {
         logger.error(exchange, orderData, resp);
         orderId = "error";
@@ -271,13 +271,15 @@ exports.GetMaxMinPrice = async (exchange, pair) => {
     orderBookData = await lbank.orderBook(pair);
     bids = orderBookData.bids;
     asks = orderBookData.asks;
+    const askPrice = Array.isArray(asks[0]) ? asks[0][0] : (asks[0]?.price || asks[0]);
+    const bidPrice = Array.isArray(bids[0]) ? bids[0][0] : (bids[0]?.price || bids[0]);
     maxPrice = parseFloat(
-      parseFloat(asks[0][0]).toFixed(
+      parseFloat(askPrice).toFixed(
         ExchangePairInfo[exchange][pair].decimalsPrice
       )
     );
     minPrice = parseFloat(
-      parseFloat(bids[0][0]).toFixed(
+      parseFloat(bidPrice).toFixed(
         ExchangePairInfo[exchange][pair].decimalsPrice
       )
     );
@@ -519,18 +521,40 @@ exports.GetOrderStatus = async (exchange, reqData) => {
       feeCurrency = "USDT";
     } else if (exchange == "lbank") {
       responseData = await lbank.orderStatus(reqData);
-      filledQty = parseFloat(responseData.data.executedQty);
-      status = responseData.data.status;
-      if (status == 2) {
-        status = "completed";
-      } else if (status == 3 || status == -1) {
-        status = "cancelled";
+      if (
+        responseData &&
+        responseData !== "error" &&
+        responseData.code == 200 &&
+        responseData.data
+      ) {
+        const item = responseData.data.item || responseData.data;
+        filledQty = parseFloat(item.cumExecQty || item.executedQty || 0);
+        fees = parseFloat(item.cumExecFee || 0);
+        feeCurrency =
+          item.settleCoin ||
+          (reqData.pair ? reqData.pair.split("-")[1] : "USDT");
+        const rawStat = String(item.orderStatus || item.status || "").toUpperCase();
+        if (rawStat === "FILLED" || rawStat === "2") {
+          status = "completed";
+        } else if (
+          rawStat === "CANCELED" ||
+          rawStat === "CANCELLED" ||
+          rawStat === "PARTIALLYFILLEDCANCELED" ||
+          rawStat === "REJECTED" ||
+          rawStat === "DEACTIVATED" ||
+          rawStat === "3" ||
+          rawStat === "-1"
+        ) {
+          status = "cancelled";
+        } else {
+          status = "active";
+        }
       } else {
-        status = "active";
+        status = reqData.status || "active";
+        filledQty = parseFloat(reqData.filledQty || 0);
+        fees = 0;
+        feeCurrency = "USDT";
       }
-      // fees = feesUSDT = filledQty * reqData.price * 0.0025;
-      fees = 0;
-      feeCurrency = "USDT";
     } else if (exchange == "biconomy") {
       responseData = await biconomy.orderStatus(reqData);
       logger.info(`[BICONOMY_DEBUG] GetOrderStatus raw responseData for order ${reqData.orderId}: ${JSON.stringify(responseData)}`);
@@ -973,30 +997,43 @@ exports.WalletBalance = async (exchange, accountData) => {
         break;
       case "lbank":
         responseData = await lbank.walletBalance(accountData);
-        for (i = 0; i < exchangeData.currency.length; i++) {
-          if (
-            responseData.data.balances.some(
-              (e) => e.asset == exchangeData.currency[i].exchangeSymbol
-            )
-          ) {
-            const data = responseData.data.balances.filter(
-              (e) => e.asset == exchangeData.currency[i].exchangeSymbol
-            )[0];
-            array = {};
-            array.currency = exchangeData.currency[i].symbol;
-            array.balance = parseFloat(data.free);
-            array.inTrade = parseFloat(data.locked);
-            array.minBalance =
-              typeof exchangeData.currency[i].minimumBalance !==
-              typeof undefined
-                ? exchangeData.currency[i].minimumBalance
-                : 0;
-            array.minArbBalance =
-              typeof exchangeData.currency[i].minArbBalance !== typeof undefined
-                ? exchangeData.currency[i].minArbBalance
-                : 0;
-            array.total = parseFloat(array.balance + array.inTrade);
-            walletData.push(array);
+        if (
+          responseData &&
+          responseData !== "error" &&
+          responseData.code == 200 &&
+          responseData.data
+        ) {
+          const balances =
+            responseData.data.currencyWalletList ||
+            responseData.data.balances ||
+            [];
+          for (i = 0; i < exchangeData.currency.length; i++) {
+            const sym = exchangeData.currency[i].exchangeSymbol.toUpperCase();
+            const data = balances.find(
+              (e) => (e.currency || e.asset || "").toUpperCase() === sym
+            );
+            if (data) {
+              array = {};
+              array.currency = exchangeData.currency[i].symbol;
+              array.balance = parseFloat(
+                data.availableBalance ?? data.free ?? 0
+              );
+              array.inTrade = parseFloat(
+                data.assetFrozenAmount ?? data.locked ?? 0
+              );
+              array.minBalance =
+                typeof exchangeData.currency[i].minimumBalance !==
+                typeof undefined
+                  ? exchangeData.currency[i].minimumBalance
+                  : 0;
+              array.minArbBalance =
+                typeof exchangeData.currency[i].minArbBalance !==
+                typeof undefined
+                  ? exchangeData.currency[i].minArbBalance
+                  : 0;
+              array.total = parseFloat(array.balance + array.inTrade);
+              walletData.push(array);
+            }
           }
         }
         break;
@@ -1182,7 +1219,11 @@ exports.LastTradedPrice = async (exchange, pair) => {
         return tickerData.data.last_price;
       case "lbank":
         tickerData = await lbank.ticker24Hr(pair);
-        return tickerData.data[0].ticker.latest;
+        return (
+          tickerData?.data?.list?.[0]?.lastPrice ??
+          tickerData?.data?.[0]?.ticker?.latest ??
+          0
+        );
       default:
         return 0;
     }
@@ -1219,7 +1260,11 @@ exports.last24HrVolume = async (exchange, pair) => {
         return tickerData.data.base_volume_24h;
       case "lbank":
         tickerData = await lbank.ticker24Hr(pair);
-        return tickerData.data[0].ticker.vol;
+        return (
+          tickerData?.data?.list?.[0]?.volume24 ??
+          tickerData?.data?.[0]?.ticker?.vol ??
+          0
+        );
       default:
         return 0;
     }
